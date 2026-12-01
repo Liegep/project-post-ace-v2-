@@ -101,7 +101,7 @@ test('empty/malformed output and malformed envelope have distinct parsing diagno
 
 test('HTTP errors and failed response status remain provider errors; sanitize reasons', async () => {
   const r = await run({ ...envelope(), status: 'failed', error: { code: 'rate_limit_exceeded', message: 'PRIVATE ERROR' } }, 429);
-  assert.equal(r.failure.code, 'provider_error'); assert.equal(r.log.providerHttpStatus, 429); assert.equal(r.log.failureReason, 'rate_limit_exceeded'); assert.equal(r.log.totalTokens, 2700);
+  assert.equal(r.failure.code, 'ai_rate_limit'); assert.equal(r.log.providerHttpStatus, 429); assert.equal(r.log.failureReason, 'rate_limit_exceeded'); assert.equal(r.log.totalTokens, 2700);
   const failed = await run({ ...envelope(), status: 'failed', error: { code: 'PRIVATE REASON' } });
   assert.equal(failed.failure.code, 'provider_error'); assert.equal(failed.log.failureReason, 'provider_failure');
 });

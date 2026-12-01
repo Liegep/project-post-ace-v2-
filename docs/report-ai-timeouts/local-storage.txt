@@ -1,0 +1,18 @@
+INVESTIGAÇÃO SEPARADA — FALLBACK LOCAL DOS RELATÓRIOS
+Data: 01/12/2026. Evidência: ReportsWorkspace.tsx e dois testes de regressão na suíte report-analysis.test.tsx.
+
+1. Falha de POST/PATCH ao salvar
+O catch grava o relatório inteiro em localStorage, mantém o editor e ativa localMode. O aviso é Rascunho salvo neste navegador. ReportAnalysisPanel recebe available=false, pois uma versão local pode não existir no servidor. Isso não indica falha da OpenAI.
+O teste confirma que as observações são preservadas no cache e que um novo salvamento explícito, seguido de listagem bem-sucedida, restaura available=true. Nenhuma análise é disparada automaticamente nesse processo.
+
+2. Falha de GET depois de PATCH bem-sucedido
+save aguarda refresh. refresh captura a falha internamente, substitui a lista pelo cache e ativa localMode. Como refresh não relança o erro, save exibe Relatório salvo como rascunho mesmo com IA desabilitada. O editor com as observações continua disponível. O teste reproduz exatamente essa combinação: PATCH bem-sucedido + GET falho + sucesso visível + botão de IA bloqueado.
+
+3. Outros caminhos existentes
+Listagem inicial falha também ativa localMode; falha ao listar clientes usa clientes de demonstração. Os catches de publicação/exclusão possuem fallback local próprio. localStorage pode falhar por quota/permissão do navegador. Não foram alterados nem apresentados como corrigidos neste PR.
+
+DECISÃO DE ESCOPO
+A política de cache/publicação e o significado de relatório salvo exigem tratamento próprio. Este ajuste registra e testa o comportamento, sem limpar cache, sincronizar automaticamente, promover relatórios locais a salvos, remover a barreira da IA ou alterar a persistência de dados reais.
+
+SOLUÇÃO MÍNIMA PARA UM PR POSTERIOR
+Separar conectividade/listagem de comprovação de persistência de cada relatório; informar distintamente Salvo no servidor, mas histórico indisponível e Salvo somente neste navegador. Oferecer reconexão apenas de leitura que preserve editor e rascunhos locais; só habilitar análise após comprovar o ID no servidor. Revisar conflitos/cache e limites de armazenamento sem merge ou substituição silenciosa de notas. Não apagar dados locais como forma de reabilitar a IA.

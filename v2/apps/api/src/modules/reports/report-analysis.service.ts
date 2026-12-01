@@ -1,3 +1,5 @@
+import { ReportAnalysisError, reportAiError } from './report-ai.errors.js';
+export { ReportAnalysisError } from './report-ai.errors.js';
 import { createHash } from 'node:crypto';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import type { AppEnv } from '../../config/env.js';
@@ -9,9 +11,6 @@ import { createReportSchema, type CreateReportInput } from './reports.schemas.js
 
 type StoredReport = NonNullable<Awaited<ReturnType<typeof findReport>>>;
 export type AnalysisConfig = Pick<AppEnv, 'OPENAI_API_KEY' | 'REPORT_AI_ENABLED' | 'REPORT_AI_MODEL' | 'REPORT_AI_MAX_OUTPUT_TOKENS' | 'REPORT_AI_TIMEOUT_MS'>;
-export class ReportAnalysisError extends Error {
-  constructor(public code: string, public statusCode: number, message: string) { super(message); }
-}
 const parseObject = (value: unknown): Record<string, unknown> => { try { return (typeof value === 'string' ? JSON.parse(value) : value) ?? {}; } catch { return {}; } };
 export function compactPublishedBrain(value: unknown) {
   const brain = parseObject(value);
@@ -115,10 +114,10 @@ export async function analyzeReport(input: { report: StoredReport; snapshot?: Cr
     const analysis = validateGroundedAnalysis(value, context); status = 'success';
     return { analysis, contextHash, telemetry: { model, inputTokens: usage?.input_tokens ?? null, outputTokens: usage?.output_tokens ?? null, totalTokens: usage?.total_tokens ?? null, durationMs: Date.now() - started } };
   } catch (error) {
-    errorCode = error instanceof ReportAnalysisError ? error.code : error instanceof ResponsesError ? error.code : phase;
+    const failure = reportAiError(error, phase);
+    errorCode = failure.code;
     if (error instanceof ResponsesError) { usage ??= error.usage; metadata = { ...metadata, ...error.metadata }; model = metadata.model ?? model; }
-    if (error instanceof ReportAnalysisError) throw error;
-    throw new ReportAnalysisError(errorCode, errorCode === 'timeout' ? 504 : 502, errorCode === 'timeout' ? 'A análise excedeu o tempo limite. Tente novamente.' : 'Não foi possível validar a análise. Tente regenerar.');
+    throw failure;
   } finally {
     input.log({ reportId: report.id, clientAccountId: report.clientAccountId, operation: 'analyzeReport', model, timestamp: new Date().toISOString(), durationMs: Date.now() - started, inputTokens: usage?.input_tokens ?? null, outputTokens: usage?.output_tokens ?? null, totalTokens: usage?.total_tokens ?? null, status, error: errorCode ?? null, contextHash,
       responseId: metadata.responseId ?? null, providerHttpStatus: metadata.providerHttpStatus ?? null,

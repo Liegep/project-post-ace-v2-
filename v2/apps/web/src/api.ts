@@ -1,3 +1,4 @@
+import { REPORT_AI_BROWSER_TIMEOUT_MS, REPORT_EXTRACTION_BROWSER_TIMEOUT_MS } from "../../../shared/report-ai-timeouts.mjs";
 import { createAdminUploadForm } from "./adminUploadForm";
 import { tracedUpload } from "./uploadTrace";
 import type { EditorialBriefData } from "./EditorialBrief";
@@ -634,7 +635,7 @@ async function fetchJson<T>(path: string, timeoutMs?: number): Promise<T> {
   return sendJson<T>(path, { method: "GET" }, timeoutMs);
 }
 
-async function sendJson<T>(path: string, init: RequestInit, timeoutMs?: number): Promise<T> {
+async function sendJson<T>(path: string, init: RequestInit, timeoutMs?: number, failureMessage?: (status: number, payload: { message?: string; code?: string } | null) => string): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Accept", "application/json");
 
@@ -658,8 +659,8 @@ async function sendJson<T>(path: string, init: RequestInit, timeoutMs?: number):
   }, timeoutMs);
 
   if (!response.ok) {
-    const payload = (await response.json().catch(() => null)) as { message?: string } | null;
-    throw new Error(payload?.message ?? `Falha ao salvar: ${response.status}`);
+    const payload = (await response.json().catch(() => null)) as { message?: string; code?: string } | null;
+    throw new Error(failureMessage ? failureMessage(response.status, payload) : payload?.message ?? `Falha ao salvar: ${response.status}`);
   }
 
   const payload = await response.json() as T;
@@ -692,8 +693,8 @@ async function sendJson<T>(path: string, init: RequestInit, timeoutMs?: number):
 }
 
 export class ApiRequestTimeoutError extends Error {
-  constructor() {
-    super("O servidor demorou para responder. Tente novamente.");
+  constructor(message = "O servidor demorou para responder. Tente novamente.") {
+    super(message);
     this.name = "ApiRequestTimeoutError";
   }
 }
@@ -924,7 +925,7 @@ export async function createAdminReport(clientAccountId: string, input: Omit<Cli
 export async function updateAdminReport(clientAccountId: string, reportId: string, input: Partial<Omit<ClientReport, "id" | "clientAccountId" | "metaDestinationName" | "status" | "publishedAt" | "createdAt" | "updatedAt">>) { return sendJson<{ report: ClientReport }>(`/api/clients/${clientAccountId}/reports/${reportId}`, { method: "PATCH", body: JSON.stringify(input) }); }
 export async function publishAdminReport(clientAccountId: string, reportId: string) { return sendJson<{ report: ClientReport }>(`/api/clients/${clientAccountId}/reports/${reportId}/publish`, { method: "POST" }); }
 export async function deleteAdminReport(clientAccountId: string, reportId: string) { return sendJson<{ ok: boolean }>(`/api/clients/${clientAccountId}/reports/${reportId}`, { method: "DELETE" }); }
-export async function extractAdminReportMetrics(clientAccountId: string, evidenceUrls: string[]) { return sendJson<{ metrics: ReportMetrics; highlights: ClientReport["highlights"] }>(`/api/clients/${clientAccountId}/reports/extract`, { method: "POST", body: JSON.stringify({ evidenceUrls }) }); }
+export async function extractAdminReportMetrics(clientAccountId: string, evidenceUrls: string[]) { return sendReportAiJson<{ metrics: ReportMetrics; highlights: ClientReport["highlights"] }>(`/api/clients/${clientAccountId}/reports/extract`, { method: "POST", body: JSON.stringify({ evidenceUrls }) }, REPORT_EXTRACTION_BROWSER_TIMEOUT_MS); }
 export async function listPortalReportsBySlug(slug: string) { const account = await findPortalAccountBySlug(slug); return fetchJson<{ items: ClientReport[] }>(`/api/portal/accounts/${account.clientAccountId}/reports`); }
 export async function listAdminInvoices() { return fetchJson<{ items: BillingInvoice[] }>("/api/invoices"); }
 export async function createAdminInvoice(input: Omit<BillingInvoice, "id" | "number" | "createdAt" | "updatedAt">) { return sendJson<{ invoice: BillingInvoice }>("/api/invoices", { method: "POST", body: JSON.stringify(input) }); }
@@ -1980,7 +1981,7 @@ export const generatePautasWithBrandBrain = (slug: string, input: BrandBrainAiGe
 export const refinePautaWithBrandBrain = (slug: string, input: { idea: BrandBrainAiIdea; direction: BrandBrainAiDirection; customDirection?: string }) => brandBrainAiAction<BrandBrainAiIdea>(slug, "refine", input);
 
 export async function analyzeAdminReport(clientAccountId: string, reportId: string, snapshot: Omit<ClientReport, "id" | "clientAccountId" | "metaDestinationName" | "status" | "publishedAt" | "createdAt" | "updatedAt">) {
-  return sendJson<import("./reportAnalysis").ReportAnalysisResult>(`/api/clients/${encodeURIComponent(clientAccountId)}/reports/${encodeURIComponent(reportId)}/ai-analysis`, { method: "POST", body: JSON.stringify({ snapshot }) });
+  return sendReportAiJson<import("./reportAnalysis").ReportAnalysisResult>(`/api/clients/${encodeURIComponent(clientAccountId)}/reports/${encodeURIComponent(reportId)}/ai-analysis`, { method: "POST", body: JSON.stringify({ snapshot }) }, REPORT_AI_BROWSER_TIMEOUT_MS);
 }
 
 export type InternalApprovalReviewer = Pick<ManagedUser, "id" | "fullName" | "email" | "globalRole">;
@@ -2032,4 +2033,27 @@ export async function loadCardTransfers(slug:string) {
 export async function runCardTransfer(slug:string, operation:Pick<CardTransferOperation,"operationKey"|"sourceCardId"|"targetClientId"|"columnId"|"mode">, action:"reserve"|"execute"|"cancel") {
   const client=await findAdminClientBySlug(slug);
   return sendJson<{ok:true;operation:CardTransferOperation}>(`/api/clients/${client.id}/card-transfers/${action}`,{method:"POST",body:JSON.stringify(operation)});
+}
+
+// Reports never retry a paid POST, including failures from an intermediary proxy.
+const reportTimeoutMessage = 'O tempo de espera terminou. O servidor pode ainda estar processando; aguarde antes de regenerar. Nenhuma tentativa foi reenviada automaticamente.';
+async function sendReportAiJson<T>(path: string, init: RequestInit, timeoutMs: number): Promise<T> {
+  try {
+    return await sendJson<T>(path, init, timeoutMs, (status, payload) => {
+      if (payload?.code === 'ai_authentication') return 'A IA não conseguiu autenticar a configuração do serviço. Peça à administração para verificar a integração.';
+      if (status === 401 || status === 403) return 'Sua sessão não tem autorização para esta análise. Entre novamente ou verifique seu acesso.';
+      if (status === 429) return 'O limite de uso da IA foi atingido. Aguarde e, se persistir, peça à administração para verificar a quota.';
+      if (status === 504 || status === 408) return reportTimeoutMessage;
+      if (['disabled', 'missing_key', 'ai_busy'].includes(payload?.code ?? '')) return payload!.message ?? 'A IA não está disponível para esta solicitação.';
+      if (status >= 500) return payload?.code && ['incomplete', 'refusal', 'parse_error', 'schema_validation_error', 'evidence_validation_error'].includes(payload.code)
+        ? payload.message ?? 'A resposta da IA não pôde ser validada. As observações foram preservadas.'
+        : 'O serviço de IA ou a conexão com o servidor está indisponível. Nenhuma nova tentativa foi feita automaticamente.';
+      return payload?.message ?? 'Não foi possível solicitar a análise. Verifique os dados do relatório.';
+    });
+  } catch (error) {
+    if (error instanceof ApiRequestTimeoutError) throw new ApiRequestTimeoutError(reportTimeoutMessage);
+    if (error instanceof SyntaxError) throw new Error('O servidor retornou uma resposta inválida. A prévia anterior e as observações foram preservadas.');
+    if (error instanceof TypeError) throw new Error('Não foi possível conectar ao servidor. Aguarde antes de regenerar; nenhuma tentativa foi reenviada automaticamente.');
+    throw error;
+  }
 }

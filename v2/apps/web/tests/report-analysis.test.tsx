@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReportAnalysisPanel } from '../src/ReportAnalysisPanel';
 import { ReportsWorkspace } from '../src/ReportsWorkspace';
 import { appendReportAnalysis, type ReportAnalysis } from '../src/reportAnalysis';
-import { analyzeAdminReport, listAdminReports, loadClientMetaDestinations, loadClientMetaInsights, loadClientMetaAdsInsights, updateAdminReport, type ClientReport } from '../src/api';
+import { analyzeAdminReport, extractAdminReportMetrics, listAdminReports, loadClientMetaDestinations, loadClientMetaInsights, loadClientMetaAdsInsights, updateAdminReport, type ClientReport } from '../src/api';
 const metrics = { instagram: { reach: 120, impressions: 200, engagement: 20, followers: 5, visits: 3, clicks: 2 }, facebook: { reach: 70, impressions: 100, engagement: 10, followers: 2, visits: 2, clicks: 1 } };
 const report: ClientReport = { id: 'report-a', clientAccountId: 'client-a', metaDestinationId: null, metaDestinationName: null, title: 'Relatório A', periodStart: '2026-09-01', periodEnd: '2026-09-30', status: 'draft', metrics, highlights: [], evidenceUrls: [], notes: 'Texto manual preservado', createdAt: '', updatedAt: '', publishedAt: null };
 const analysis: ReportAnalysis = { executiveSummary: 'Resumo com 120 de alcance.', keyFindings: ['fact', 'interpretation', 'hypothesis'].map(type => ({ title: type, finding: 'Achado', evidence: 'Alcance 120', evidenceRefs: ['current.instagram.reach'], type: type as 'fact' | 'interpretation' | 'hypothesis' })), whatWorked: [], attentionPoints: [], platformComparison: null, contentInsights: [], nextSteps: [], experiments: [], confidenceNotes: ['Dados comparativos insuficientes.'] };
@@ -132,5 +132,66 @@ describe('Meta report import period guard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Importar dados da Meta' }));
     await screen.findByText('Dados orgânicos e de anúncios importados da Meta com sucesso.');
     expect(loadClientMetaInsights).toHaveBeenCalledWith('client-a', '2026-09-01', '2026-10-07', 'facebook-only');
+  });
+});
+
+describe('report AI preservation and late responses', () => {
+  it('failed regeneration preserves the previous preview and inserts it only on request', async () => {
+    const insert = vi.fn(); render(<ReportAnalysisPanel report={report} available onInsert={insert} />); clickAnalyze(); await waitPreview();
+    mockAnalyze.mockRejectedValueOnce(new Error('O limite de uso da IA foi atingido.'));
+    fireEvent.click(screen.getByRole('button', { name: 'Regenerar análise' }));
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'O limite de uso da IA foi atingido.');
+    expect(screen.getByText(analysis.executiveSummary)).toBeTruthy(); expect(insert).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Inserir nas observações' }));
+    expect(insert.mock.calls[0][0]).toContain(report.notes); expect(insert.mock.calls[0][0]).toContain(analysis.executiveSummary); expect(mockAnalyze).toHaveBeenCalledTimes(2);
+  });
+  it('closing while pending keeps generation locked; late result stays discarded', async () => {
+    let resolve!: (value: { analysis: ReportAnalysis; contextHash: string }) => void;
+    mockAnalyze.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    render(<ReportAnalysisPanel report={report} available onInsert={vi.fn()} />); clickAnalyze();
+    fireEvent.click(screen.getByRole('button', { name: 'Fechar análise' })); clickAnalyze();
+    expect(mockAnalyze).toHaveBeenCalledTimes(1); expect((screen.getByRole('button', { name: '✦ Analisar relatório com IA' }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => resolve({ analysis, contextHash: 'late' })); expect(screen.queryByRole('dialog')).toBeNull();
+    clickAnalyze(); await waitPreview(); expect(mockAnalyze).toHaveBeenCalledTimes(2);
+  });
+  it('a stale generation cannot replace edits made during the request', async () => {
+    let resolve!: (value: { analysis: ReportAnalysis; contextHash: string }) => void; mockAnalyze.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    const insert = vi.fn(); const { rerender } = render(<ReportAnalysisPanel report={report} available onInsert={insert} />); clickAnalyze();
+    rerender(<ReportAnalysisPanel report={{ ...report, notes: 'New saved notes' }} available onInsert={insert} />);
+    await act(async () => resolve({ analysis, contextHash: 'late' })); expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'O relatório mudou durante a análise. Regere para usar os dados atuais.');
+    expect(screen.queryByText(analysis.executiveSummary)).toBeNull(); expect(insert).not.toHaveBeenCalled();
+  });
+  it('late extraction cannot overwrite manual edits or notes and is not retried', async () => {
+    let resolve!: (value: { metrics: typeof metrics; highlights: [] }) => void;
+    vi.mocked(extractAdminReportMetrics).mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    render(<ReportsWorkspace />); fireEvent.click(await screen.findByRole('button', { name: /Relatório A/ }));
+    fireEvent.change(document.querySelector('input[type=file]')!, { target: { files: [new File(['image'], 'capture.webp', { type: 'image/webp' })] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Analisar com IA' })); await waitFor(() => expect(resolve).toBeTypeOf('function'));
+    fireEvent.change(screen.getByLabelText('Título'), { target: { value: 'Manual title preserved' } });
+    await act(async () => resolve({ metrics: { ...metrics, instagram: { ...metrics.instagram, reach: 9999 } }, highlights: [] }));
+    expect((screen.getByLabelText('Título') as HTMLInputElement).value).toBe('Manual title preserved');
+    fireEvent.click(screen.getByRole('button', { name: 'Salvar rascunho' })); await screen.findByText('Relatório salvo como rascunho.');
+    expect(vi.mocked(updateAdminReport).mock.calls.at(-1)![2]).toMatchObject({ title: 'Manual title preserved', notes: report.notes, metrics: { instagram: { reach: 120 } } });
+    expect(extractAdminReportMetrics).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('local storage investigation, separate from AI transport', () => {
+  it('save failure preserves local notes and disables AI; successful explicit save restores availability', async () => {
+    window.localStorage.clear(); vi.mocked(updateAdminReport).mockRejectedValueOnce(new Error('Synthetic server failure'));
+    render(<ReportsWorkspace />); fireEvent.click(await screen.findByRole('button', { name: /Relatório A/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Salvar rascunho' })); await screen.findByText('Rascunho salvo neste navegador.');
+    expect(JSON.stringify(window.localStorage)).toContain('Texto manual preservado');
+    expect((screen.getByRole('button', { name: '✦ Analisar relatório com IA' }) as HTMLButtonElement).disabled).toBe(true); expect(mockAnalyze).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Salvar rascunho' })); await screen.findByText('Relatório salvo como rascunho.');
+    expect((screen.getByRole('button', { name: '✦ Analisar relatório com IA' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(vi.mocked(updateAdminReport).mock.calls.at(-1)![2].notes).toBe(report.notes); window.localStorage.clear();
+  });
+  it('failed GET refresh after successful save can disable AI despite success message', async () => {
+    render(<ReportsWorkspace />); fireEvent.click(await screen.findByRole('button', { name: /Relatório A/ }));
+    vi.mocked(listAdminReports).mockRejectedValueOnce(new Error('Synthetic GET failure'));
+    fireEvent.click(screen.getByRole('button', { name: 'Salvar rascunho' })); await screen.findByText('Relatório salvo como rascunho.');
+    expect((screen.getByRole('button', { name: '✦ Analisar relatório com IA' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(vi.mocked(updateAdminReport).mock.calls.at(-1)![2].notes).toBe(report.notes); expect(mockAnalyze).not.toHaveBeenCalled();
   });
 });
