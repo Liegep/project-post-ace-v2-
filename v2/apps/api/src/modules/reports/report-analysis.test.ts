@@ -1,3 +1,7 @@
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { openAiResponses, type StructuredProvider } from '../../lib/openai-responses.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import Fastify from 'fastify';
@@ -20,7 +24,7 @@ const config: AnalysisConfig = { REPORT_AI_ENABLED: true, OPENAI_API_KEY: 'mock-
 const sources = { previous: undefined, brain: null, assets: null };
 const auth: AuthContext = { user: { id: 'u', fullName: 'User', email: 'test@example.com', globalRole: 'super_admin', avatarUrl: null, locale: 'pt', isActive: true }, memberships: [{ clientAccountId: 'client-a', membershipRole: 'colaborador', portalAccessLevel: 'admin', isPrimary: true, clientName: 'A', clientSlug: 'a', ownerUserId: null }] };
 function row(item: typeof report) { return { id: item.id, client_account_id: item.clientAccountId, meta_destination_id: item.metaDestinationId, meta_destination_name: item.metaDestinationName, title: item.title, period_start: item.periodStart, period_end: item.periodEnd, status: item.status, metrics_json: item.metrics, highlights_json: item.highlights, evidence_urls_json: [], notes: item.notes, published_at: null, created_at: '', updated_at: '' }; }
-async function fixture(provider?: ResponsesProvider, changes: Partial<AnalysisConfig> = {}, user: AuthContext | null = auth) {
+async function fixture(provider?: ResponsesProvider, changes: Partial<AppEnv> = {}, user: AuthContext | null = auth, extractionProvider?: StructuredProvider) {
   const calls: ResponsesRequest[] = []; const queries: Array<{ sql: string; params: unknown[] }> = [];
   const other = { ...report, id: 'report-b', clientAccountId: 'client-b', title: 'SECRET CLIENT B' };
   const previous = { ...report, id: 'previous-a', periodStart: '2026-08-01', periodEnd: '2026-08-31', notes: 'DO NOT SEND PREVIOUS NOTES' };
@@ -39,7 +43,7 @@ async function fixture(provider?: ResponsesProvider, changes: Partial<AnalysisCo
     throw new Error('Unexpected SQL');
   } } as unknown as Pool);
   app.addHook('onRequest', async request => { request.auth = user; });
-  await app.register(reportRoutes, { prefix: '/api', analysisProvider: async (request, signal) => { calls.push(request); return provider ? provider(request, signal) : { text: JSON.stringify(output()), usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 } }; } });
+  await app.register(reportRoutes, { prefix: '/api', extractionProvider, analysisProvider: async (request, signal) => { calls.push(request); return provider ? provider(request, signal) : { text: JSON.stringify(output()), usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 } }; } });
   return { app, calls, queries, logs, analyze: (payload: object = {}) => app.inject({ method: 'POST', url: '/api/clients/client-a/reports/report-a/ai-analysis', payload }) };
 }
 test('opening/listing a report makes no provider call', async () => { const f = await fixture(); try { assert.equal((await f.app.inject('/api/clients/client-a/reports')).statusCode, 200); assert.equal(f.calls.length, 0); } finally { await f.app.close(); } });
@@ -144,4 +148,69 @@ test('Hostinger-safe log message retains only diagnostic metadata even on valida
     assert.equal(metadata.responseId, 'resp_safe001'); assert.equal(metadata.totalTokens, 120); assert.deepEqual(metadata, record.entry);
     assert.ok(!record.message.includes(report.notes)); assert.ok(!record.message.includes('OFFICIAL A')); assert.ok(!record.message.includes('mock-key'));
   } finally { await f.app.close(); }
+});
+
+
+test('provider authentication, quota and availability errors are specific and sanitized at HTTP boundary', async () => {
+  for (const [status, code, http, message] of [[401, 'ai_authentication', 502, /autenticar/], [403, 'ai_authentication', 502, /autenticar/], [429, 'ai_rate_limit', 429, /limite de uso/], [500, 'provider_error', 503, /indisponível/]] as const) {
+    let paid = 0;
+    const f = await fixture(createResponsesProvider('mock', async () => { paid++; return new Response(JSON.stringify({ error: { code: status === 429 ? 'insufficient_quota' : 'invalid_request_error', message: 'PRIVATE PROVIDER MESSAGE' } }), { status }); }));
+    try {
+      const r = await f.analyze(); assert.equal(r.statusCode, http); assert.equal(r.json().code, code); assert.match(r.json().message, message);
+      assert.doesNotMatch(r.body, /PRIVATE/); assert.equal(paid, 1); assert.equal((f.logs.find(item => item.message?.startsWith('Report AI analysis '))!.entry as any).providerHttpStatus, status);
+    } finally { await f.app.close(); }
+  }
+});
+
+test('overlapping generation is blocked before a second paid request, explicit regeneration works after settlement', async () => {
+  let release!: () => void;
+  const f = await fixture(async () => { await new Promise<void>(resolve => { release = resolve; }); return { text: JSON.stringify(output()) }; }, { REPORT_AI_TIMEOUT_MS: 1000 });
+  try {
+    const first = f.analyze();
+    while (!release) await new Promise(resolve => setImmediate(resolve));
+    const duplicate = await f.analyze(); assert.equal(duplicate.statusCode, 409); assert.equal(duplicate.json().code, 'ai_busy'); assert.equal(f.calls.length, 1);
+    release(); assert.equal((await first).statusCode, 200);
+    const next = f.analyze();
+    while (f.calls.length < 2) await new Promise(resolve => setImmediate(resolve));
+    release(); assert.equal((await next).statusCode, 200); assert.equal(f.calls.length, 2);
+    assert.ok(f.queries.every(q => q.sql.startsWith('SELECT')));
+  } finally { await f.app.close(); }
+});
+
+test('late provider result after API timeout is ignored and never persisted or retried', async () => {
+  let release!: (value: { text: string }) => void;
+  const f = await fixture(() => new Promise(resolve => { release = resolve; }), { REPORT_AI_TIMEOUT_MS: 10 });
+  try {
+    const result = await f.analyze(); assert.equal(result.statusCode, 504);
+    release({ text: JSON.stringify(output()) }); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.length, 1); const analysisLogs = f.logs.filter(item => item.message?.startsWith('Report AI analysis ')); assert.equal(analysisLogs.length, 1); assert.equal((analysisLogs[0].entry as any).status, 'error');
+    assert.ok(f.queries.every(q => q.sql.startsWith('SELECT')));
+  } finally { await f.app.close(); }
+});
+
+test('capture extraction shares specific errors, 30s API budget, and overlap protection without writes/retries', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'report-captures-test-'));
+  await writeFile(path.join(directory, 'abc-123.webp'), 'synthetic-image');
+  try {
+    for (const [status, code] of [[401, 'ai_authentication'], [429, 'ai_rate_limit'], [503, 'unavailable']] as const) {
+      let calls = 0;
+      const f = await fixture(undefined, { UPLOAD_DIR: directory }, auth, openAiResponses(async () => { calls++; return new Response('{}', { status }); }));
+      try {
+        const r = await f.app.inject({ method: 'POST', url: '/api/clients/client-a/reports/extract', payload: { evidenceUrls: ['/api/uploads/abc-123.webp'] } });
+        assert.equal(r.json().code, code); assert.equal(calls, 1); assert.ok(f.queries.every(q => q.sql.startsWith('SELECT')));
+      } finally { await f.app.close(); }
+    }
+    let release!: () => void, calls = 0;
+    const f = await fixture(undefined, { UPLOAD_DIR: directory }, auth, async request => {
+      calls++; assert.equal(request.timeoutMs, 30_000);
+      await new Promise<void>(resolve => { release = resolve; });
+      return { value: { metrics, highlights: [] }, model: request.model, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } };
+    });
+    const extract = () => f.app.inject({ method: 'POST', url: '/api/clients/client-a/reports/extract', payload: { evidenceUrls: ['/api/uploads/abc-123.webp'] } });
+    try {
+      const first = extract(); while (!release) await new Promise(resolve => setImmediate(resolve));
+      assert.equal((await extract()).statusCode, 409); assert.equal(calls, 1);
+      release(); assert.equal((await first).statusCode, 200);
+    } finally { await f.app.close(); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

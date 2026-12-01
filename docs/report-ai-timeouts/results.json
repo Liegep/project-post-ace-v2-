@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-01",
+  "base": "cabea62fcf1bf72c7d08b9e384124325e864622f",
+  "node": "22.23.5",
+  "general": {
+    "passed": 737,
+    "failed": 0,
+    "skipped": 0
+  },
+  "reports_vitest": {
+    "passed": 38,
+    "failed": 0,
+    "files": 2
+  },
+  "typecheck": "passed",
+  "api_and_web_build": "passed",
+  "diff_check": "passed",
+  "real_openai_calls": 0,
+  "production_access": false,
+  "database_migrations": false,
+  "proxy_timeout_verified": false,
+  "distributed_deduplication": false,
+  "local_storage_policy_changed": false
+}

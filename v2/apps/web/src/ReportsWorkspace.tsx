@@ -1,3 +1,4 @@
+import { analysisEditorKey } from "./reportAnalysis";
 import { ReportAnalysisPanel } from "./ReportAnalysisPanel";
 import { formatReportMetric, reportGrowthLabels, reportMetricMetadata } from "./reportMetricPresentation";
 import { useEffect, useRef, useState } from "react";
@@ -357,6 +358,9 @@ function adsFromMeta(insights: ClientMetaAdsInsights): NonNullable<ReportMetrics
 
 export function ReportsWorkspace({ newReportSignal = 0 }: { newReportSignal?: number }) {
   const [clients, setClients] = useState<AdminClientOption[]>([]); const [clientId, setClientId] = useState(""); const [reports, setReports] = useState<ClientReport[]>([]); const [editing, setEditing] = useState<ClientReport | null>(null); const [files, setFiles] = useState<Record<string, File>>({}); const [reading, setReading] = useState(false); const [importingMeta, setImportingMeta] = useState(false); const [message, setMessage] = useState(""); const [messageTone, setMessageTone] = useState<"success" | "warning" | "error" | "timeout">("success"); const [localMode, setLocalMode] = useState(false); const [importedFields, setImportedFields] = useState<string[]>([]); const [metaStatus, setMetaStatus] = useState<MetaStatus | null>(null); const [metaAssets, setMetaAssets] = useState<ClientMetaAssets | null>(null); const [metaDestinations, setMetaDestinations] = useState<MetaPublishDestination[]>([]); const [selectedMetaDestinationId, setSelectedMetaDestinationId] = useState("");
+  const latestEditor = useRef(editing); latestEditor.current = editing;
+  const captureRun = useRef(0), capturePending = useRef<number | null>(null);
+  useEffect(() => () => { ++captureRun.current; }, []);
   const selectedClient = clients.find((client) => client.id === clientId);
   const selectedMetaDestination = metaDestinations.find((destination) => destination.id === selectedMetaDestinationId) ?? null;
   const refresh = async (id = clientId) => { if (!id) return; try { const response = await listAdminReports(id); setReports(response.items); setLocalMode(false); } catch { setLocalMode(true); setReports(readLocalReports(id)); } };
@@ -428,7 +432,24 @@ export function ReportsWorkspace({ newReportSignal = 0 }: { newReportSignal?: nu
       setMessage(timedOut ? "A importação excedeu o tempo limite. Os dados existentes foram preservados." : error instanceof Error ? `Erro de API: ${error.message}` : "Erro de API: não foi possível concluir a importação da Meta.");
     } finally { setImportingMeta(false); }
   };
-  const readScreenshots = async () => { if (!editing || !Object.keys(files).length) return; setReading(true); setMessage(""); try { const evidenceUrls = await Promise.all(Object.values(files).map(uploadAdminMedia)); const extracted = await extractAdminReportMetrics(clientId, evidenceUrls); setEditing({ ...editing, metrics: extracted.metrics, highlights: extracted.highlights, evidenceUrls: [...editing.evidenceUrls, ...evidenceUrls] }); setImportedFields([]); setMessageTone("success"); setMessage("Análise concluída. Revise os números e os conteúdos em destaque antes de salvar."); } catch (error) { setMessageTone("error"); setMessage(error instanceof Error ? error.message : "Não foi possível analisar as capturas. Você pode preencher os campos manualmente."); } finally { setReading(false); } };
+  const readScreenshots = async () => {
+    if (!editing || !Object.keys(files).length || capturePending.current !== null) return;
+    const run = ++captureRun.current; capturePending.current = run;
+    const requestKey = analysisEditorKey(editing);
+    setReading(true); setMessage("");
+    const stillCurrent = () => captureRun.current === run && latestEditor.current != null && analysisEditorKey(latestEditor.current) === requestKey;
+    try {
+      const evidenceUrls = await Promise.all(Object.values(files).map(uploadAdminMedia));
+      // Do not pay for an extraction if the editor changed while uploading.
+      if (!stillCurrent()) return;
+      const extracted = await extractAdminReportMetrics(clientId, evidenceUrls);
+      if (!stillCurrent()) return;
+      setEditing({ ...editing, metrics: extracted.metrics, highlights: extracted.highlights, evidenceUrls: [...editing.evidenceUrls, ...evidenceUrls] });
+      setImportedFields([]); setMessageTone("success"); setMessage("Análise concluída. Revise os números e os conteúdos em destaque antes de salvar.");
+    } catch (error) {
+      if (stillCurrent()) { setMessageTone("error"); setMessage(error instanceof Error ? error.message : "Não foi possível analisar as capturas. Você pode preencher os campos manualmente."); }
+    } finally { if (capturePending.current === run) { capturePending.current = null; if (captureRun.current === run) setReading(false); } }
+  };
   const changeMetric = (channel: "instagram" | "facebook", key: string, raw: string) => { if (!editing) return; const value = raw === "" ? null : key === "followersNet" ? Number(raw) || 0 : Math.max(0, Number(raw) || 0); setEditing({ ...editing, metrics: { ...editing.metrics, [channel]: { ...editing.metrics[channel], [key]: value,
       ...(["followersGained", "followersLost"].includes(key) ? { followersNet: (key === "followersGained" ? value : editing.metrics[channel].followersGained) == null || (key === "followersLost" ? value : editing.metrics[channel].followersLost) == null ? null : (key === "followersGained" ? value! : editing.metrics[channel].followersGained!) - (key === "followersLost" ? value! : editing.metrics[channel].followersLost!) } : {}),
       metricMetadata: Object.fromEntries(Object.entries(editing.metrics[channel].metricMetadata ?? {}).filter(([metric]) => metric !== key && (!(["followersGained", "followersLost"].includes(key)) || metric !== "followersNet"))) } } }); setImportedFields((current) => current.filter((field) => field !== `${channel}.${key}`)); };

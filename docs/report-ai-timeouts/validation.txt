@@ -1,0 +1,59 @@
+CORREÇÃO ISOLADA DA IA DOS RELATÓRIOS — 01/12/2026
+Base: main cabea62fcf1bf72c7d08b9e384124325e864622f
+Branch: codex/report-ai-timeouts
+
+COMPORTAMENTO
+A análise não passa mais pelo timeout HTTP genérico de 20s. Seu orçamento no navegador é 130s, cobrindo o máximo configurável de 120s do provider na API e 10s de entrega. O timeout efetivo do provider continua REPORT_AI_TIMEOUT_MS (45s por padrão); não foi aumentado. Extração de capturas: API 30s e navegador 40s. Esses limites agora estão centralizados em v2/shared/report-ai-timeouts.mjs; env.ts usa a mesma constante máxima sem alterar defaults/configuração efetiva.
+
+O navegador respeita erros antecipados da API ou de um proxy, inclusive HTTP 504/408 e páginas HTML de erro. Aumentar a espera do navegador não amplia limites de infraestrutura. Não há timeout do proxy versionado nesta main, e seu valor real não foi consultado. Este PR não afirma que o fluxo está restaurado em produção.
+
+A classificação de erros foi adicionada SOMENTE aos relatórios: autenticação da OpenAI (401/403 do provider -> HTTP 502 e código ai_authentication, distinto da sessão do usuário), limite/quota (429 -> ai_rate_limit), timeout, indisponibilidade, recusa, resposta incompleta e falhas de validação. Metadados sanitizados continuam nos logs; não se devolvem mensagens ou corpos brutos do provider. Brand Brain/Radar e o transporte OpenAI compartilhado não foram modificados.
+
+NENHUM RETRY AUTOMÁTICO
+Cada clique dispara no máximo um POST de análise. Fechar o modal não libera imediatamente outro clique enquanto aquela requisição está pendente. Um bloqueio em memória por relatório na instância da API recusa sobreposição com 409 antes de uma segunda chamada paga. Extração tem bloqueio por cliente nessa instância. Depois de a requisição terminar, Regenerar permanece disponível por decisão humana.
+
+O bloqueio não é distribuído entre processos/instâncias e não sobrevive a reinício. Cancelar HTTP/provider não comprova cancelamento da cobrança no serviço externo. Após timeout de proxy/rede, o resultado pode ser incerto: a interface informa que o servidor pode continuar trabalhando e não reenvia. Deduplicação durável e recuperação de resultados após desconexão exigiriam arquitetura/persistência próprias; não foram incluídas neste ajuste sem banco.
+
+PRESERVAÇÃO
+Regenerar mantém a última prévia até uma nova análise válida substituí-la. Falha não apaga essa prévia nem observações. Inserir nas observações continua sendo uma ação humana, seguida de Salvar; nenhuma geração grava/pública automaticamente. O limite de 10000 caracteres e a proteção contra prévia de dados alterados continuam valendo. Descartar a prévia explicitamente continua possível.
+
+Respostas após fechamento/troca/edição não inserem resultado antigo. A leitura de capturas também verifica se o editor continua sendo o mesmo antes de pagar por extração após upload e antes de aplicar métricas; respostas antigas não substituem edições manuais ou observações. Uploads já enviados não são apagados por esta proteção.
+
+TESTES — NODE 22.23.5
+1. Suíte geral API/web Node: 737 testes passaram, zero falhas/skips.
+   cd v2
+   npm exec --yes --package=node@22 -- npm --workspace @design-hub-v2/api test
+2. UI/HTTP de relatórios (Vitest 3.2.7): 38 testes passaram em 2 arquivos, zero falhas.
+   cd v2
+   npm exec --yes --package=node@22 -- npm --workspace @design-hub-v2/web run test:reports
+3. Typecheck API e web: aprovado.
+   cd v2
+   npm exec --yes --package=node@22 -- npm run check
+4. Build API e web: aprovado. Aviso existente de chunks >500 kB.
+   cd v2
+   npm exec --yes --package=node@22 -- npm run build
+5. git diff --check: aprovado.
+
+CENÁRIOS RELEVANTES
+- Funções HTTP reais do frontend completam aos 25s e 44s, além do limite antigo, e aos 121s (máximo de provider + entrega), usando relógio virtual e fetch sintético; exatamente um POST.
+- Capturas completam aos 29s, navegador mantém margem até 40s.
+- Timeout do navegador aborta a espera; entrega tardia não vira resultado nem dispara retry.
+- API: timeout abortável e resolução tardia do provider não geram sucesso posterior, escrita ou retry.
+- Proxy/servidor: 401, 403, 429, 500, 502, 503 e 504; resposta HTML no erro; HTML inválido em HTTP 200; rede indisponível.
+- Autenticação/quota/indisponibilidade de OpenAI são testadas no transporte real com HTTP injetado e na rota Fastify, sem OpenAI real.
+- Sobreposição recusada sem segunda chamada; regeneração explícita depois de concluir funciona.
+- Regeneração falha preservando prévia anterior; inserção mantém texto manual como prefixo.
+- Fechar modal pendente não inicia outra análise; resposta antiga não reabre modal.
+- Edição durante geração/extração não é sobrescrita.
+- Fallback local investigado separadamente em local-storage.txt com dois testes.
+
+LIMITES DOS TESTES
+Os tempos longos são virtuais; não representam medição de latência real nem prova de limite do proxy. Rotas Fastify usam injeção e SQL sintético; UI usa jsdom. Não houve browser real, IA real, banco remoto, migrations, staging ou produção. Nenhuma operação de login/OAuth/refresh foi realizada.
+
+npm ci do V2 passou com scripts desativados. O package-lock.json da raiz já está divergente do package.json na main: npm ci na raiz falhou antes dos testes por dependências ausentes no lock. Para executar Vitest, as dependências declaradas da raiz foram instaladas apenas neste worktree com npm install --ignore-scripts --package-lock=false; nenhum lockfile ou dependência declarada foi alterado pelo PR. O novo script test:reports apenas torna a suíte existente e a nova suíte HTTP executáveis juntas. As primeiras execuções dos testes novos tiveram ajustes de harness/logs e de comando de config; os totais acima vêm das execuções finais aprovadas.
+
+VERIFICAÇÃO DE PROXY PENDENTE ANTES DE LIBERAÇÃO
+Em uma inspeção autorizada, sem salvar configuração, registrar timeout efetivo do proxy, comando/SHA implantados e REPORT_AI_TIMEOUT_MS efetivo. Correlacionar logs existentes de uma tentativa (horário, duração, status e código sanitizado). Provider timeout não inclui todo o tempo de banco/contexto/upload. Se o limite externo for menor que o tempo total da operação, este PR não remove esse gargalo: decidir separadamente entre budget de provider compatível e arquitetura assíncrona. Não aumentar orçamento/provider, reexecutar IA ou alterar Hostinger para produzir evidência nesta etapa.
+
+ESCOPO PRESERVADO
+Sem alterações de produção, credenciais, banco, schema, migrations, Hostinger, merge ou deploy. PR #54 segue em rascunho e no head f48b1981f23563c8fbf3e7e706709f53b618a6c1. PR #67 e código do Radar não foram alterados. Trabalho original fora deste worktree preservado.

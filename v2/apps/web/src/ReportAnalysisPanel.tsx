@@ -7,23 +7,23 @@ export function ReportAnalysisPanel({ report, available, onInsert }: { report: C
   const [open, setOpen] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState('');
   const [preview, setPreview] = useState<{ key: string; analysis: ReportAnalysis } | null>(null);
   const key = analysisEditorKey(report); const currentKey = useRef(key); currentKey.current = key;
-  const generation = useRef(0); const pending = useRef(false);
+  const generation = useRef(0); const pending = useRef<number | null>(null);
   const trigger = useRef<HTMLButtonElement>(null); const panel = useRef<HTMLDivElement>(null);
-  useEffect(() => { generation.current++; pending.current = false; setBusy(false); setPreview(null); setOpen(false); setError(''); }, [report.id, report.clientAccountId]);
+  useEffect(() => { generation.current++; pending.current = null; setBusy(false); setPreview(null); setOpen(false); setError(''); }, [report.id, report.clientAccountId]);
   useEffect(() => () => { generation.current++; }, []);
   useEffect(() => { if (!open) return; const previous = document.activeElement as HTMLElement | null; panel.current?.focus(); return () => { previous?.focus(); }; }, [open]);
-  const discard = () => { generation.current++; pending.current = false; setOpen(false); setBusy(false); setPreview(null); setError(''); trigger.current?.focus(); };
+  const discard = () => { generation.current++; setOpen(false); setPreview(null); setError(''); trigger.current?.focus(); };
   const analyze = async () => {
-    if (pending.current || !available || !report.id) return;
-    pending.current = true; const run = ++generation.current; const requestKey = key;
-    setOpen(true); setBusy(true); setPreview(null); setError('');
+    if (pending.current !== null || !available || !report.id) return;
+    const run = ++generation.current; pending.current = run; const requestKey = key;
+    setOpen(true); setBusy(true); setError('');
     try {
       const result = await analyzeAdminReport(report.clientAccountId, report.id, analysisSnapshot(report));
       if (run !== generation.current) return;
       if (currentKey.current !== requestKey) { setError('O relatório mudou durante a análise. Regere para usar os dados atuais.'); return; }
       setPreview({ key: requestKey, analysis: result.analysis });
     } catch (failure) { if (run === generation.current) setError(failure instanceof Error ? failure.message : 'Não foi possível analisar o relatório.'); }
-    finally { if (run === generation.current) { pending.current = false; setBusy(false); } }
+    finally { if (pending.current === run) { pending.current = null; setBusy(false); } }
   };
   const insert = () => {
     if (!preview || preview.key !== key || busy) return;
@@ -33,6 +33,7 @@ export function ReportAnalysisPanel({ report, available, onInsert }: { report: C
   const points = (title: string, items: Array<{ title: string; explanation: string; evidence: string }>) => <section><h3>{title}</h3>{items.length ? items.map((item, i) => <article key={i}><h4>{item.title}</h4><p>{item.explanation}</p><small>{item.evidence}</small></article>) : <p>Não há dados suficientes para concluir este ponto.</p>}</section>;
   return <div className="report-ai-control">
     <button ref={trigger} type="button" className="ghost-button" disabled={!available || !report.id || busy} onClick={() => void analyze()}>✦ Analisar relatório com IA</button>
+    {busy && !open ? <small role="status">Há uma análise em andamento. Aguarde antes de gerar outra.</small> : null}
     {!available || !report.id ? <small>Salve o relatório no servidor para habilitar a análise.</small> : null}
     {open ? <div className="report-ai-overlay"><div className="report-ai-panel" role="dialog" aria-modal="true" aria-labelledby="report-ai-title" tabIndex={-1} ref={panel} onKeyDown={event => {
       if (event.key === 'Escape') discard();

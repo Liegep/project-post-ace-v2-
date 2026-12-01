@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",
+    "test:reports": "vitest run --config vitest.config.ts",
     "test:proposal-timeline": "tsx --test tests/proposalTimeline.test.tsx tests/proposalPremium.test.tsx",
     "test:proposal-timeline:browser": "node tests/proposalTimeline.browser.mjs",
     "test:rail": "tsx --test tests/floatingRail.test.tsx",
